@@ -61,3 +61,10 @@ NOTE: conversion scripts are located under `tools/mtmd/legacy-models`
 - [MiniCPM-V 2.6](../../docs/multimodal/minicpmv2.6.md)
 - [MiniCPM-o 2.6](../../docs/multimodal/minicpmo2.6.md)
 - [IBM Granite Vision](../../docs/multimodal/granitevision.md)
+- **HumanOmni** (SigLIP + Qwen2): For a **single-checkpoint** layout (e.g. `actionr1` with `model.safetensors` containing vision + mm_projector + LLM):
+  1. Run `humanomni_surgery.py -m <checkpoint_dir>` (requires `torch`, `safetensors`). This creates `vision_extract/` and `mm_projector.bin`.
+  2. Convert LLM: `convert_hf_to_gguf.py <checkpoint_dir> --outfile <dir>/model.gguf --outtype f16`.
+  3. Convert mmproj: `convert_image_encoder_to_gguf.py -m <dir>/vision_extract --llava-projector <dir>/mm_projector.bin --projector-type humanomni --clip-model-is-siglip -o <dir>`.
+  4. Run `llama-cli -m <dir>/model.gguf --mmproj <dir>/mmproj-model-f16.gguf ...`.
+  Or use the all-in-one script: `./legacy-models/convert_humanomni_to_gguf.sh <checkpoint_dir>` (then `llama-cli -m <dir>/model.gguf --mmproj <dir>/mmproj-model-f16.gguf`). Loadable-only support; inference correctness (e.g. multi-branch, BERT gate) is TODO.
+  **Video:** Use `./legacy-models/run_actionr1_video.sh <video.mp4> "<prompt>" [model_dir]` to extract 16 frames and run inference. Requires `ffmpeg` (or set `FFMPEG`/`FFPROBE`). The script prefers `llama-mtmd-cli` for single-turn; with `llama-cli` it passes `-st`. For quantized inference, set `ACTIONR1_USE_QUANTIZED=1` (creates `model-Q4_K_M.gguf` if missing). Set `ACTIONR1_DRY_RUN=1` to extract frames and print the exact inference command without running it.

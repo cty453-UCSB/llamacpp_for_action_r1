@@ -173,6 +173,16 @@ ggml_cgraph * clip_graph_llava::build() {
                 embeddings = ggml_add(ctx0, embeddings, model.mm_2_b);
             }
         }
+        else if (proj_type == PROJECTOR_TYPE_HUMANOMNI) {
+            // HumanOmni face-branch MLP: Linear->GELU->Linear. Use exact erf GELU to match HF (PyTorch nn.GELU default).
+            embeddings = ggml_mul_mat(ctx0, model.mm_0_w, embeddings);
+            embeddings = ggml_add(ctx0, embeddings, model.mm_0_b);
+            embeddings = ggml_gelu_erf(ctx0, embeddings);
+            if (model.mm_2_w) {
+                embeddings = ggml_mul_mat(ctx0, model.mm_2_w, embeddings);
+                embeddings = ggml_add(ctx0, embeddings, model.mm_2_b);
+            }
+        }
         else if (proj_type == PROJECTOR_TYPE_MLP_NORM) {
             embeddings = ggml_mul_mat(ctx0, model.mm_0_w, embeddings);
             embeddings = ggml_add(ctx0, embeddings, model.mm_0_b);

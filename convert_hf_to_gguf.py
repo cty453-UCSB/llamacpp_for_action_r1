@@ -3494,7 +3494,7 @@ class QwenModel(TextModel):
         self._set_vocab_qwen()
 
 
-@ModelBase.register("Qwen2Model", "Qwen2ForCausalLM", "Qwen2AudioForConditionalGeneration", "KORMoForCausalLM", "AudioFlamingo3ForConditionalGeneration")
+@ModelBase.register("Qwen2Model", "Qwen2ForCausalLM", "Qwen2AudioForConditionalGeneration", "KORMoForCausalLM", "AudioFlamingo3ForConditionalGeneration", "HumanOmniQwen2ForCausalLM")
 class Qwen2Model(TextModel):
     model_arch = gguf.MODEL_ARCH.QWEN2
 
@@ -3513,10 +3513,12 @@ class Qwen2Model(TextModel):
             name = f"model.{name}"  # map to Qwen2ForCausalLM tensors
         if "language_model." in name:
             name = name.replace("language_model.", "") # for InternVL
+        # Skip vision, projector, BERT gate, and audio for MLLM variants (e.g. HumanOmni, LLaVA-style).
         if name.startswith("mlp") or name.startswith("multi_modal_projector") \
                 or name.startswith("vision_model") or name.startswith("audio_tower") \
-                or name.startswith("model.vision_tower") or name.startswith("model.multi_modal_projector"):
-            # skip vision and audio tensors
+                or name.startswith("model.vision_tower") or name.startswith("model.multi_modal_projector") \
+                or "mm_projector" in name or "bert_model" in name or "bert_gate" in name \
+                or "audio_projector" in name:
             return
         yield from super().modify_tensors(data_torch, name, bid)
 

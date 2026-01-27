@@ -834,6 +834,7 @@ static ggml_cgraph * clip_image_build_graph(clip_ctx * ctx, const clip_image_f32
         case PROJECTOR_TYPE_LDP:
         case PROJECTOR_TYPE_LDPV2:
         case PROJECTOR_TYPE_GLM_EDGE:
+        case PROJECTOR_TYPE_HUMANOMNI:
             {
                 builder = std::make_unique<clip_graph_llava>(ctx, img);
             } break;
@@ -1039,17 +1040,24 @@ struct clip_model_loader {
             hparams.has_llava_projector = model.proj_type == PROJECTOR_TYPE_MLP
                                        || model.proj_type == PROJECTOR_TYPE_MLP_NORM
                                        || model.proj_type == PROJECTOR_TYPE_LDP
-                                       || model.proj_type == PROJECTOR_TYPE_LDPV2;
+                                       || model.proj_type == PROJECTOR_TYPE_LDPV2
+                                       || model.proj_type == PROJECTOR_TYPE_HUMANOMNI;
 
             {
                 bool use_gelu = false;
+                bool use_gelu_erf = false;
                 bool use_silu = false;
                 get_bool(KEY_USE_GELU, use_gelu, false);
+                get_bool(KEY_USE_GELU_ERF, use_gelu_erf, false);
                 get_bool(KEY_USE_SILU, use_silu, false);
                 if (use_gelu && use_silu) {
                     throw std::runtime_error(string_format("%s: both use_gelu and use_silu are set to true\n", __func__));
                 }
-                if (use_gelu) {
+                if (use_gelu_erf) {
+                    // Exact GELU (erf): 0.5*x*(1+erf(x/sqrt(2))). Matches PyTorch nn.GELU default, HF SigLIP/HumanOmni.
+                    hparams.ffn_op = FFN_GELU_ERF;
+                    log_ffn_op = "gelu_erf";
+                } else if (use_gelu) {
                     hparams.ffn_op = FFN_GELU;
                     log_ffn_op = "gelu";
                 } else if (use_silu) {
@@ -1227,6 +1235,10 @@ struct clip_model_loader {
                         hparams.audio_window_len       = 400;
                         hparams.audio_hop_len          = 160;
                     } break;
+                case PROJECTOR_TYPE_HUMANOMNI:
+                    {
+                        // No extra params. SigLIP + MLP use standard vision config from GGUF.
+                    } break;
                 default:
                     break;
             }
@@ -1391,19 +1403,23 @@ struct clip_model_loader {
 
             // some models already exported with legacy (incorrect) naming which is quite messy, let's fix it here
             // note: Qwen model converted from the old surgery script has n_ff = 0, so we cannot use n_ff to check!
+            // HumanOmni (SigLIP) convert maps fc1->ffn_down, fc2->ffn_up; we need up=expansion(fc1), down=projection(fc2), so swap.
             bool is_ffn_swapped = (
                     // only old models need this fix
                     model.proj_type == PROJECTOR_TYPE_MLP
                     || model.proj_type == PROJECTOR_TYPE_MLP_NORM
                     || model.proj_type == PROJECTOR_TYPE_LDP
                     || model.proj_type == PROJECTOR_TYPE_LDPV2
+                    || model.proj_type == PROJECTOR_TYPE_HUMANOMNI
                     || model.proj_type == PROJECTOR_TYPE_QWEN2VL
                     || model.proj_type == PROJECTOR_TYPE_QWEN25VL
                     || model.proj_type == PROJECTOR_TYPE_GLM_EDGE
                     || model.proj_type == PROJECTOR_TYPE_GEMMA3
                     || model.proj_type == PROJECTOR_TYPE_IDEFICS3
                     || model.proj_type == PROJECTOR_TYPE_MINICPMV
-                ) && layer.ff_up_w && layer.ff_down_w && layer.ff_down_w->ne[0] == hparams.n_embd;
+                ) && layer.ff_up_w && layer.ff_down_w
+                && (layer.ff_down_w->ne[0] == hparams.n_embd
+                    || (model.proj_type == PROJECTOR_TYPE_HUMANOMNI && hparams.n_ff > 0 && layer.ff_down_w->ne[0] == hparams.n_ff));
             if (is_ffn_swapped) {
                 // swap up and down weights
                 ggml_tensor * tmp = layer.ff_up_w;
@@ -1442,6 +1458,16 @@ struct clip_model_loader {
                         // TODO: this is a hack to support Yi-type llava
                         model.proj_type = PROJECTOR_TYPE_MLP_NORM;
                     }
+                    model.image_newline = get_tensor(TN_IMAGE_NEWLINE, false);
+                } break;
+            case PROJECTOR_TYPE_HUMANOMNI:
+                // HumanOmni: SigLIP + MLP projector. Uses same tensor layout as LLaVA MLP (mm.0, mm.2).
+                // TODO: Full HumanOmni uses multi-branch (video/body/face) + BERT gate; math may differ.
+                {
+                    model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"), false);
+                    model.mm_0_b = get_tensor(string_format(TN_LLAVA_PROJ, 0, "bias"), false);
+                    model.mm_2_w = get_tensor(string_format(TN_LLAVA_PROJ, 2, "weight"), false);
+                    model.mm_2_b = get_tensor(string_format(TN_LLAVA_PROJ, 2, "bias"), false);
                     model.image_newline = get_tensor(TN_IMAGE_NEWLINE, false);
                 } break;
             case PROJECTOR_TYPE_LDP:
@@ -3042,8 +3068,10 @@ bool clip_image_preprocess(struct clip_ctx * ctx, const clip_image_u8 * img, str
         case PROJECTOR_TYPE_LDP:
         case PROJECTOR_TYPE_LDPV2:
         case PROJECTOR_TYPE_COGVLM: // TODO @ngxson : is this correct for cogvlm?
+        case PROJECTOR_TYPE_HUMANOMNI:
             {
                 // TODO @ngxson : refactor the code below to avoid duplicated logic
+                // HumanOmni uses same preprocessing as LLaVA. TODO: multi-frame video path may differ.
 
                 // the logic below is to pad the shorter side to the longer side with a background color: rgb(122, 116, 104)
                 // see https://github.com/haotian-liu/LLaVA/blob/e854a2bf85118c504f6f16bf5c3c7c92f8fa8c6b/llava/conversation.py#L113-L156
@@ -3178,6 +3206,7 @@ int clip_n_output_tokens(const struct clip_ctx * ctx, struct clip_image_f32 * im
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_JANUS_PRO:
+        case PROJECTOR_TYPE_HUMANOMNI:
             {
                 // do nothing
             } break;
@@ -3612,6 +3641,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
         case PROJECTOR_TYPE_MLP_NORM:
         case PROJECTOR_TYPE_LDP:
         case PROJECTOR_TYPE_LDPV2:
+        case PROJECTOR_TYPE_HUMANOMNI:
             {
                 // llava and other models
                 std::vector<int32_t> positions(n_pos);
@@ -3731,6 +3761,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_MLP:
         case PROJECTOR_TYPE_PIXTRAL:
         case PROJECTOR_TYPE_LIGHTONOCR:
+        case PROJECTOR_TYPE_HUMANOMNI:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_MLP_NORM:
             return ctx->model.mm_3_b->ne[0];

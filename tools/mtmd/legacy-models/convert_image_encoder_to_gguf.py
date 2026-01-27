@@ -16,7 +16,14 @@ def k(raw_key: str, arch: str) -> str:
     return raw_key.format(arch=arch)
 
 
-def should_skip_tensor(name: str, has_text: bool, has_vision: bool, has_llava: bool) -> bool:
+def should_skip_tensor(
+    name: str,
+    has_text: bool,
+    has_vision: bool,
+    has_llava: bool,
+    *,
+    include_vision_post_ln: bool = False,
+) -> bool:
     if name in (
         "logit_scale",
         "text_model.embeddings.position_ids",
@@ -24,8 +31,12 @@ def should_skip_tensor(name: str, has_text: bool, has_vision: bool, has_llava: b
     ):
         return True
 
-    if has_llava and name in ["visual_projection.weight", "vision_model.post_layernorm.weight", "vision_model.post_layernorm.bias"]:
+    if has_llava and name == "visual_projection.weight":
         return True
+    # SigLIP/HumanOmni apply post_layernorm to encoder output per HF; include it for numerical match.
+    # Classic LLaVA (CLIP) uses intermediate layers and skips post_ln.
+    if has_llava and name in ("vision_model.post_layernorm.weight", "vision_model.post_layernorm.bias"):
+        return not include_vision_post_ln
 
     if name.startswith("v") and not has_vision:
         return True
@@ -104,8 +115,8 @@ encoder_group.add_argument("--clip-model-is-openclip", action="store_true", requ
 encoder_group.add_argument("--clip-model-is-siglip", action="store_true", required=False,
                 help="the visual encoder is Siglip.")
 
-ap.add_argument("--llava-projector", help="Path to llava.projector file. If specified, save an image encoder for LLaVA models.")
-ap.add_argument("--projector-type", help="Type of projector. Possible values: mlp, ldp, ldpv2", choices=["mlp", "ldp", "ldpv2"], default="mlp")
+ap.add_argument("--llava-projector", help="Path to llava.projector or mm_projector.bin. If specified, save an image encoder for LLaVA/HumanOmni models.")
+ap.add_argument("--projector-type", help="Type of projector. Possible values: mlp, ldp, ldpv2, humanomni", choices=["mlp", "ldp", "ldpv2", "humanomni"], default="mlp")
 ap.add_argument("-o", "--output-dir", help="Directory to save GGUF files. Default is the original model directory", default=None)
 # Example --image_mean 0.48145466 0.4578275 0.40821073 --image_std 0.26862954 0.26130258 0.27577711
 # Example --image_mean 0.5 0.5 0.5 --image_std 0.5 0.5 0.5
@@ -205,8 +216,8 @@ if args.text_only:
 elif args.vision_only and not has_llava_projector:
     fout.add_description("vision-only CLIP model")
 elif has_llava_projector:
-    fout.add_description("image encoder for LLaVA")
-    # add projector type
+    fout.add_description("image encoder for LLaVA" if args.projector_type != "humanomni" else "image encoder for HumanOmni (SigLIP + MLP)")
+    # add projector type (humanomni uses same GGUF layout as mlp; llama.cpp PROJECTOR_TYPE_HUMANOMNI)
     fout.add_string("clip.projector_type", args.projector_type)
 else:
     fout.add_description("two-tower CLIP model")
@@ -278,7 +289,9 @@ if has_vision_encoder:
     if feature_layers:
         block_count = max(feature_layers)
     else:
-        block_count = v_hparams["num_hidden_layers"] - 1 if has_llava_projector else v_hparams["num_hidden_layers"]
+        # HumanOmni uses SigLIP (patch-only); keep all layers. LLaVA drops last.
+        drop_last = has_llava_projector and getattr(args, "projector_type", "mlp") != "humanomni"
+        block_count = v_hparams["num_hidden_layers"] - 1 if drop_last else v_hparams["num_hidden_layers"]
     fout.add_uint32(k(KEY_BLOCK_COUNT, VISION), block_count)
                             #     /**
                             #      "image_grid_pinpoints": [
@@ -344,19 +357,29 @@ if has_vision_encoder:
 
 use_gelu = v_hparams["hidden_act"] == "gelu"
 fout.add_bool("clip.use_gelu", use_gelu)
+# SigLIP / HumanOmni use PyTorch nn.GELU default (exact erf). Use erf for numerical match.
+use_gelu_erf = bool(args.clip_model_is_siglip or getattr(args, "projector_type", "mlp") == "humanomni")
+if use_gelu_erf:
+    fout.add_bool("clip.use_gelu_erf", True)
 
 
 if has_llava_projector:
     # By default, we drop the last layer for llava projector
-    # models unless we have explicitly set vision feature layers
-    if feature_layers is None:
-        model.vision_model.encoder.layers.pop(-1)
-    else:
-        model.vision_model.encoder.layers = model.vision_model.encoder.layers[:max(feature_layers)]
+    # models unless we have explicitly set vision feature layers.
+    # HumanOmni uses SigLIP (patch-only); do NOT drop last layer.
+    if args.projector_type != "humanomni":
+        if feature_layers is None:
+            model.vision_model.encoder.layers.pop(-1)
+        else:
+            model.vision_model.encoder.layers = model.vision_model.encoder.layers[:max(feature_layers)]
 
-    projector = torch.load(args.llava_projector)
+    projector = torch.load(args.llava_projector, map_location="cpu")
     for name, data in projector.items():
-        name = get_tensor_name(name)
+        # HumanOmni mm_projector.bin may have keys like 0.weight, 2.weight (no mm prefix)
+        if args.projector_type == "humanomni" and "mm_projector" not in name and re.match(r"^\d+\.(weight|bias)$", name):
+            name = "mm." + name
+        else:
+            name = get_tensor_name(name)
         # pw and dw conv ndim==4
         if data.ndim == 2 or data.ndim == 4:
             data = data.squeeze().numpy().astype(np.float16)
@@ -367,9 +390,15 @@ if has_llava_projector:
 
     print("Projector tensors added\n")
 
+include_vision_post_ln = bool(
+    args.clip_model_is_siglip or getattr(args, "projector_type", "mlp") == "humanomni"
+)
 state_dict = model.state_dict()
 for name, data in state_dict.items():
-    if should_skip_tensor(name, has_text_encoder, has_vision_encoder, has_llava_projector):
+    if should_skip_tensor(
+        name, has_text_encoder, has_vision_encoder, has_llava_projector,
+        include_vision_post_ln=include_vision_post_ln,
+    ):
         # we don't need this
         print(f"skipping parameter: {name}")
         continue

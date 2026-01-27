@@ -24,6 +24,7 @@
 #define KEY_HAS_AUDIO_ENC       "clip.has_audio_encoder"
 #define KEY_HAS_VISION_ENC      "clip.has_vision_encoder"
 #define KEY_USE_GELU            "clip.use_gelu"
+#define KEY_USE_GELU_ERF        "clip.use_gelu_erf"
 #define KEY_USE_SILU            "clip.use_silu"
 
 #define KEY_N_EMBD              "clip.%s.embedding_length"
@@ -233,6 +234,7 @@ enum projector_type {
     PROJECTOR_TYPE_LFM2A,
     PROJECTOR_TYPE_GLM4V,
     PROJECTOR_TYPE_YOUTUVL,
+    PROJECTOR_TYPE_HUMANOMNI,  // HumanOmni: SigLIP + MLP projector (Qwen2 LLM). TODO: multi-branch/BERT gate math may differ.
     PROJECTOR_TYPE_UNKNOWN,
 };
 
@@ -266,6 +268,7 @@ static std::map<projector_type, std::string> PROJECTOR_TYPE_NAMES = {
     { PROJECTOR_TYPE_LFM2A,     "lfm2a"},
     { PROJECTOR_TYPE_GLM4V,     "glm4v"},
     { PROJECTOR_TYPE_YOUTUVL,   "youtuvl"},
+    { PROJECTOR_TYPE_HUMANOMNI, "humanomni"},
 };
 
 static projector_type clip_projector_type_from_string(const std::string & str) {
