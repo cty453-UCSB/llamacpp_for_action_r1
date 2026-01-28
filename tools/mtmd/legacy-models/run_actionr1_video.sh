@@ -18,9 +18,11 @@
 #   LLAMA_CLI              path to llama-cli or llama-mtmd-cli (overrides LLAMA_BUILD_DIR)
 #   FFMPEG / FFPROBE       paths to ffmpeg/ffprobe if not in PATH
 #   ACTIONR1_DRY_RUN       set to 1 to extract frames, print the inference command, and exit
+#   ACTIONR1_CTX_LEN       context size for inference (default 4096; increase if "memory slot" errors)
 
 set -e
 DRY_RUN="${ACTIONR1_DRY_RUN:-0}"
+CTX_LEN="${ACTIONR1_CTX_LEN:-4096}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLAMA_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -145,9 +147,9 @@ if [[ "$DRY_RUN" == "1" ]]; then
   echo "Dry run. Inference command (copy-paste to run manually):"
   echo ""
   if [[ "$(basename "$CLI")" == "llama-mtmd-cli" ]]; then
-    echo "  $CLI -m \"$LLM_GGUF\" --mmproj \"$MMPROJ\" --image \"$IMAGES_CSV\" -p \"$PROMPT\" -c 2048 -ngl 99"
+    echo "  $CLI -m \"$LLM_GGUF\" --mmproj \"$MMPROJ\" --image \"$IMAGES_CSV\" -p \"$PROMPT\" -c $CTX_LEN -ngl 99"
   else
-    echo "  $CLI -m \"$LLM_GGUF\" --mmproj \"$MMPROJ\" --image \"$IMAGES_CSV\" -p \"$PROMPT\" -c 2048 -ngl 99 -st"
+    echo "  $CLI -m \"$LLM_GGUF\" --mmproj \"$MMPROJ\" --image \"$IMAGES_CSV\" -p \"$PROMPT\" -c $CTX_LEN -ngl 99 -st"
   fi
   echo ""
   echo "Frames (for --image) saved in: $FRAME_DIR"
@@ -157,7 +159,7 @@ run_mtmd() {
   "$CLI" -m "$LLM_GGUF" --mmproj "$MMPROJ" \
     --image "$IMAGES_CSV" \
     -p "$PROMPT" \
-    -c 2048 \
+    -c "$CTX_LEN" \
     -ngl 99 \
     "$@"
 }
