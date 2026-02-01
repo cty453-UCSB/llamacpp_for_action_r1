@@ -3969,6 +3969,132 @@ class Qwen25OmniModel(Qwen2VLVisionModel):
         yield from super().modify_tensors(data_torch, name, bid)
 
 
+@ModelBase.register("HumanOmniQwen2ForCausalLM")
+class ActionR1Model(TextModel):
+    model_arch = gguf.MODEL_ARCH.ACTIONR1
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+
+    def set_vocab(self):
+        try:
+            self._set_vocab_sentencepiece()
+        except FileNotFoundError:
+            self._set_vocab_gpt2()
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # Skip vision/projection/BERT tensors - they are handled by the vision model or not needed
+        if name.startswith(("model.vision_tower", "model.mm_projector", "model.bert_model", "model.bert_gate",
+                            "vision_tower", "mm_projector", "bert_model", "bert_gate")):
+            logger.info(f"Skipping multimodal tensor: {name}")
+            return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("HumanOmniQwen2ForCausalLM")
+class ActionR1VisionModel(MmprojModel):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Setup vision config for SigLIP
+        if self.hparams_vision is None:
+            # Load SigLIP config from the vision tower path
+            vision_tower_name = self.global_config.get('mm_vision_tower', 'google/siglip-base-patch16-224')
+            logger.info(f"Loading vision config from: {vision_tower_name}")
+            try:
+                from transformers import SiglipVisionConfig
+                siglip_config = SiglipVisionConfig.from_pretrained(vision_tower_name)
+                self.hparams_vision = {
+                    "image_size": siglip_config.image_size,
+                    "patch_size": siglip_config.patch_size,
+                    "hidden_size": siglip_config.hidden_size,
+                    "intermediate_size": siglip_config.intermediate_size,
+                    "num_hidden_layers": siglip_config.num_hidden_layers,
+                    "num_attention_heads": siglip_config.num_attention_heads,
+                    "layer_norm_eps": siglip_config.layer_norm_eps,
+                }
+                logger.info(f"Loaded SigLIP config: {self.hparams_vision}")
+            except Exception as e:
+                logger.warning(f"Failed to load SigLIP config: {e}, using defaults")
+                # Fallback to default SigLIP-base config
+                self.hparams_vision = {
+                    "image_size": 224,
+                    "patch_size": 16,
+                    "hidden_size": 768,
+                    "intermediate_size": 3072,
+                    "num_hidden_layers": 12,
+                    "num_attention_heads": 12,
+                    "layer_norm_eps": 1e-6,
+                }
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams_vision is not None
+        
+        # Set vision projector type for ActionR1
+        # Use a simple custom projector type name
+        # Our MLP is: Linear(768->896) -> GELU -> Linear(896->896)
+        self.gguf_writer.add_string("clip.projector_type", "mlp")
+        
+        # Add vision parameters
+        self.gguf_writer.add_vision_attention_layernorm_eps(self.global_config.get("rms_norm_eps", 1e-6))
+        
+        # Add number of frames for video processing
+        num_frames = self.global_config.get("num_frames", 16)
+        # Store as a custom key since there's no standard GGUF key for this
+        self.gguf_writer.add_uint32(f"{self.model_arch.name.lower()}.num_frames", num_frames)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # Skip all text model tensors (these are in the main model, not mmproj)
+        if name.startswith(("model.embed_tokens", "model.layers.", "model.norm")):
+            logger.debug(f"Skipping text model tensor: {name}")
+            return
+        
+        # Process vision tower tensors (SigLIP encoder)
+        if name.startswith("model.vision_tower."):
+            # Skip the attention pooling head - not needed for feature extraction
+            if ".head." in name or "post_layernorm" in name:
+                logger.debug(f"Skipping SigLIP head tensor: {name}")
+                return
+            
+            # Remove "model." prefix and keep vision_tower prefix for SigLIP
+            # SigLIP encoder is compatible with llama.cpp's CLIP infrastructure
+            new_name = name.replace("model.vision_tower.vision_tower.", "vision_tower.")
+            logger.info(f"Converting vision tensor: {name} -> {new_name}")
+            yield from super().modify_tensors(data_torch, new_name, bid)
+        
+        # Process projector tensors - use the simple face branch (MLP)
+        elif name.startswith("model.mm_projector."):
+            # Only keep the face branch MLP (simplest projector)
+            if "mlp_2xgelu_face" in name:
+                # Map to simple LLaVA MLP projector names
+                # The LLaVA MLP projector uses mm.0 (first linear) and mm.2 (second linear after GELU)
+                # mlp_2xgelu_face.0.weight -> mm.0.weight  
+                # mlp_2xgelu_face.2.weight -> mm.2.weight
+                parts = name.split(".")
+                layer_idx = parts[-2]  # Get the layer index (0 or 2)
+                param_type = parts[-1]  # Get weight or bias
+                
+                if layer_idx in ["0", "2"]:
+                    # Keep the same index (0 and 2)
+                    new_name = f"mm.{layer_idx}.{param_type}"
+                    logger.info(f"Converting projector tensor: {name} -> {new_name}")
+                    yield from super().modify_tensors(data_torch, new_name, bid)
+                else:
+                    logger.warning(f"Unexpected projector layer index: {name}")
+                    return
+            # Skip complex 3-branch stuff and BERT
+            elif any(skip in name for skip in ["s1_video", "s2_video", "s1_body", "s2_body", 
+                                                  "sampler_video", "sampler_body", 
+                                                  "readout_video", "readout_body"]):
+                logger.debug(f"Skipping complex projector tensor: {name}")
+                return
+        
+        # Skip BERT gating model (not needed for simplified version)
+        elif name.startswith("model.bert_model.") or name.startswith("model.bert_gate."):
+            logger.debug(f"Skipping BERT tensor: {name}")
+            return
+
+
 @ModelBase.register("InternVisionModel")
 class InternVisionModel(MmprojModel):
     def set_gguf_parameters(self):
